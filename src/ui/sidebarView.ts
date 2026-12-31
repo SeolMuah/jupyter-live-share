@@ -132,7 +132,7 @@ export class SessionViewProvider implements vscode.WebviewViewProvider {
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ws://localhost:* http://localhost:*;">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ws://127.0.0.1:* http://127.0.0.1:*;">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -782,7 +782,7 @@ export class SessionViewProvider implements vscode.WebviewViewProvider {
 
       // URL copy
       infoUrl.addEventListener('click', () => {
-        const url = infoUrl.textContent;
+        const url = currentState && currentState.url;
         if (url) {
           navigator.clipboard.writeText(url).then(() => {
             copiedToast.classList.add('show');
@@ -825,7 +825,7 @@ export class SessionViewProvider implements vscode.WebviewViewProvider {
           ws = null;
         }
         try {
-          ws = new WebSocket('ws://localhost:' + port);
+          ws = new WebSocket('ws://127.0.0.1:' + port);
 
           ws.onopen = () => {
             ws.send(JSON.stringify({
@@ -1088,7 +1088,7 @@ export class SessionViewProvider implements vscode.WebviewViewProvider {
               tunnelStatusEl.textContent = state.tunnelStatus;
               // Classify: retry → warning, failed → error, else info
               tunnelStatusRow.className = 'info-row tunnel-status ' +
-                (state.tunnelStatus.includes('failed') || state.tunnelStatus.includes('실패') ? 'error' :
+                (/failed|실패|끊김/.test(state.tunnelStatus) ? 'error' :
                  state.tunnelStatus.includes('retry') || state.tunnelStatus.includes('재시도') ? 'warning' : 'info');
             } else {
               tunnelStatusRow.style.display = 'none';

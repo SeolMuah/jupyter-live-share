@@ -61,6 +61,11 @@ export class TunnelManager {
   private binDir: string;
   // 세션 내 확정된 cloudflared 경로. start()의 재시도 루프가 버전검사/다운로드를 반복하지 않도록 캐싱.
   private resolvedBinary: string | null = null;
+  // stop()이 불린 뒤에는 재시도나 다운로드가 끝나더라도 cloudflared를 새로 띄우지 않는다.
+  private stopped = false;
+
+  /** 주소를 받은 뒤 cloudflared가 스스로 종료됐을 때 호출된다 (stop()으로 끈 경우는 제외). */
+  onUnexpectedExit: (() => void) | null = null;
 
   /**
    * @param storageDir 확장의 globalStorage 경로 (context.globalStorageUri.fsPath).
@@ -87,12 +92,13 @@ export class TunnelManager {
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= TunnelManager.MAX_RETRIES; attempt++) {
+      if (this.stopped) break;
       try {
         if (attempt > 0) {
           const msg = `Tunnel retry (${attempt}/${TunnelManager.MAX_RETRIES})...`;
           Logger.info(msg);
           onProgress?.(msg);
-          this.stop();
+          this.killProcess();
           await new Promise(r => setTimeout(r, TunnelManager.RETRY_DELAY_MS));
         }
 
@@ -125,6 +131,7 @@ export class TunnelManager {
 
   private async startOnce(port: number): Promise<string> {
     const cloudflaredPath = await this.ensureBinary();
+    if (this.stopped) throw new Error('Tunnel was stopped');
     return new Promise((resolve, reject) => {
       let settled = false;
 
@@ -161,12 +168,13 @@ export class TunnelManager {
       };
 
       const timeout = setTimeout(() => {
-        this.stop();
+        this.killProcess();
         settle(false, new Error('Tunnel creation timed out (30s). Check your internet connection.'));
       }, 30000);
 
       this.process = spawn(cloudflaredPath, [
-        'tunnel', '--url', `http://localhost:${port}`,
+        // localhost로 두면 ::1이 먼저 선택되어, 같은 포트를 IPv6로 쓰는 다른 앱이 학생에게 노출될 수 있다
+        'tunnel', '--url', `http://127.0.0.1:${port}`,
         '--no-autoupdate',
       ]);
 
@@ -174,7 +182,8 @@ export class TunnelManager {
         const text = data.toString();
         Logger.info(`[cloudflared] ${text.trim()}`);
 
-        const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/);
+        // 생성에 실패하면 오류 문구에 api.trycloudflare.com이 찍힌다. 공유 주소로 읽으면 안 된다.
+        const match = text.match(/https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com/);
         if (match && !settled) {
           this.tunnelUrl = match[0];
           Logger.info(`Tunnel URL: ${this.tunnelUrl}`);
@@ -221,7 +230,9 @@ export class TunnelManager {
       // stop()은 this.process를 먼저 null로 만들므로, 의도적 종료는 여기서 걸러진다.
       if (this.process === proc) {
         Logger.warn(`cloudflared exited unexpectedly (code ${code}) — tunnel is down`);
+        this.process = null;
         this.tunnelUrl = null;
+        this.onUnexpectedExit?.();
       }
     });
     // 남은 stdio는 계속 흘려보내고(버퍼 정체 방지), 스트림 error도 흡수한다.
@@ -231,7 +242,13 @@ export class TunnelManager {
     proc.stderr?.resume();
   }
 
+  /** 터널을 끝낸다. 진행 중인 start()도 더 이상 재시도하지 않는다. */
   stop() {
+    this.stopped = true;
+    this.killProcess();
+  }
+
+  private killProcess() {
     if (this.process) {
       // Windows에서는 프로세스 트리 전체 종료 필요
       if (process.platform === 'win32') {

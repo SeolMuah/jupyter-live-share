@@ -55,6 +55,7 @@
 
   // 교사 토큰이 서버에서 거부(4003)된 뒤에는 재접속이 없으므로 상태 문구를 안내로 고정
   let teacherTokenRejected = false;
+  let sessionFull = false; // 정원 초과로 거부됨. 자리가 나면 websocket.js가 자동으로 다시 접속한다.
 
   // Chat/Poll state
   let myNickname = '';
@@ -724,6 +725,8 @@
 
   function handleJoinResult(data) {
     if (data.success) {
+      sessionFull = false;
+      connectionStatus.style.display = 'none';
       pinScreen.style.display = 'none';
       needsPin = false;
       // Notify VS Code extension of successful auth (include PIN for chat panel)
@@ -756,6 +759,10 @@
         if (btnPoll) btnPoll.style.display = 'none'; // 연결 없는 탭에 교사 UI 잔존 방지
         statusText.textContent = '세션이 바뀌었습니다. Open in Browser로 다시 열어주세요.';
         connectionStatus.style.display = 'block';
+      } else if (data.error === 'Session is full') {
+        // alert는 재시도 때마다 화면을 막으므로 쓰지 않는다
+        sessionFull = true;
+        showSessionFull();
       } else {
         alert(data.error || 'Failed to join session');
       }
@@ -1625,7 +1632,19 @@
 
   // === Connection Status ===
 
-  function handleStatus(status) {
+  function showSessionFull() {
+    connectionStatus.style.display = 'block';
+    statusText.textContent = '정원이 가득 찼습니다. 자리가 나면 자동으로 접속합니다.';
+  }
+
+  function handleStatus(status, closeCode) {
+    // 정원 초과가 아닌 이유로 끊겼으면(수업 종료, 네트워크 단절) 평소 안내로 돌아간다
+    if (status === 'disconnected' && closeCode !== 4002) sessionFull = false;
+    // 자리를 기다리는 동안에는 접속과 끊김이 반복되므로 안내 문구를 그대로 둔다
+    if (sessionFull) {
+      showSessionFull();
+      return;
+    }
     switch (status) {
       case 'connecting':
         connectionStatus.style.display = 'block';

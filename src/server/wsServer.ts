@@ -228,6 +228,8 @@ export function startWsServer(
   // 미인증 연결 홍수로 인한 FD/메모리 고갈(DoS)을 방어한다.
   const connectionCap = maxViewers * CONNECTION_CAP_MULTIPLIER + CONNECTION_CAP_BASE;
 
+  // 이전 서버의 close 이벤트가 늦게 도착해도 새 세션의 상태를 건드리지 않도록 자기 서버를 붙잡아 둔다
+  const ownServer = wss;
   wss.on('connection', (ws) => {
     // 이 시점에 새 소켓은 이미 wss.clients에 포함되어 size에 반영되어 있다.
     if (wss && wss.clients.size > connectionCap) {
@@ -557,14 +559,14 @@ export function startWsServer(
     ws.on('close', () => {
       clearTimeout(graceTimer);
       // Only decrement if this client was actually counted as a viewer
-      if (meta.countedAsViewer) {
+      if (meta.countedAsViewer && wss === ownServer) {
         meta.countedAsViewer = false; // Prevent double decrement
         viewerCount = Math.max(0, viewerCount - 1);
         Logger.info(`Viewer disconnected (total: ${viewerCount})`);
         broadcast('viewers:count', { count: viewerCount });
         onViewerCountChange?.(viewerCount);
       }
-      if (meta.countedAsChatOnly) {
+      if (meta.countedAsChatOnly && wss === ownServer) {
         meta.countedAsChatOnly = false; // Prevent double decrement
         chatOnlyCount = Math.max(0, chatOnlyCount - 1);
       }
@@ -585,7 +587,7 @@ export function startWsServer(
   // viewerCount/chatOnlyCount correctly — no separate cleanup needed here.
   // 이전 세션의 인터벌이 남아있으면 정리 (start/stop 반복 시 인터벌 누수 방지)
   if (heartbeatInterval) { clearInterval(heartbeatInterval); heartbeatInterval = null; }
-  heartbeatInterval = setInterval(() => {
+  const ownHeartbeat = setInterval(() => {
     if (!wss) return;
     wss.clients.forEach((client) => {
       // setInterval 콜백은 VS Code가 감싸주지 않으므로, 여기서 throw가 새면 프로세스
@@ -604,12 +606,11 @@ export function startWsServer(
       }
     });
   }, HEARTBEAT_INTERVAL_MS);
+  heartbeatInterval = ownHeartbeat;
 
   wss.on('close', () => {
-    if (heartbeatInterval) {
-      clearInterval(heartbeatInterval);
-      heartbeatInterval = null;
-    }
+    clearInterval(ownHeartbeat);
+    if (heartbeatInterval === ownHeartbeat) heartbeatInterval = null;
   });
 
   Logger.info('WebSocket server started');
@@ -760,7 +761,8 @@ export function stopWsServer(): Promise<void> {
     // 소유 모델이라 일괄 소거하면 소유권이 깨진다. 실제로 여기서 비우면 확장 활성화 시
     // 1회만 등록하는 terminalShare의 스냅샷 리스너가 두 번째 세션부터 영영 사라진다.
 
-    if (!wss) {
+    const closing = wss;
+    if (!closing) {
       resolve();
       return;
     }
@@ -776,10 +778,11 @@ export function stopWsServer(): Promise<void> {
       resolve();
     }, SHUTDOWN_TIMEOUT);
 
-    wss.close(() => {
+    closing.close(() => {
       clearTimeout(forceShutdown);
       Logger.info('WebSocket server stopped');
-      wss = null;
+      // 강제 종료 뒤에는 이 콜백이 새 세션이 시작된 다음에 불릴 수 있다
+      if (wss === closing) wss = null;
       resolve();
     });
 

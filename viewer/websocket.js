@@ -10,6 +10,7 @@ const WsClient = (() => {
   let extraJoinData = null;
 
   const MAX_RECONNECT_DELAY = 30000; // 30s max
+  const SESSION_FULL_RETRY_MS = 15000;
 
   function getWsUrl() {
     if (window.__WS_URL__) return window.__WS_URL__;
@@ -67,11 +68,17 @@ const WsClient = (() => {
 
     ws.onclose = (event) => {
       console.log('WebSocket closed:', event.code, event.reason);
-      statusHandler?.('disconnected');
+      statusHandler?.('disconnected', event.code);
 
-      // Don't reconnect on: normal close, auth failure, session full, invalid teacher token
+      // 정원 초과(4002): 끊긴 학생의 이전 접속이 최대 1분쯤 자리를 차지하므로, 천천히 다시 시도한다
+      if (event.code === 4002) {
+        _scheduleReconnect(SESSION_FULL_RETRY_MS);
+        return;
+      }
+
+      // Don't reconnect on: normal close, auth failure, invalid teacher token
       // (4003: stale/빈 교사 토큰 — 같은 토큰으로 재조인해봐야 다시 거부되므로 중단)
-      if (event.code === 1000 || event.code === 4001 || event.code === 4002 || event.code === 4003) return;
+      if (event.code === 1000 || event.code === 4001 || event.code === 4003) return;
 
       _scheduleReconnect();
     };
@@ -81,11 +88,13 @@ const WsClient = (() => {
     };
   }
 
-  function _scheduleReconnect() {
+  function _scheduleReconnect(baseDelay) {
     if (reconnectTimer) return;
 
     // Exponential backoff: 1s, 2s, 4s, 8s, 16s, 30s (max)
-    const delay = Math.min(1000 * Math.pow(2, reconnectAttempt), MAX_RECONNECT_DELAY);
+    const base = baseDelay || Math.min(1000 * Math.pow(2, reconnectAttempt), MAX_RECONNECT_DELAY);
+    // 한꺼번에 끊긴 학생들이 같은 순간에 몰리지 않도록 0.5~1.5배로 흩어 놓는다
+    const delay = Math.round(base * (0.5 + Math.random()));
     reconnectAttempt++;
 
     console.log(`Reconnecting in ${delay / 1000}s (attempt ${reconnectAttempt})...`);

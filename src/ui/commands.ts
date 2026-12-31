@@ -1,8 +1,8 @@
 import * as vscode from 'vscode';
 import * as crypto from 'crypto';
-import { startHttpServer, stopHttpServer } from '../server/httpServer';
-import { startWsServer, stopWsServer, setSessionPin, setOnViewerCountChange, setTeacherName, setTeacherToken, getTeacherToken } from '../server/wsServer';
-import { TunnelManager } from '../server/tunnel';
+import { startHttpServer, stopHttpServer, getServerPort } from '../server/httpServer';
+import { startWsServer, stopWsServer, setSessionPin, setOnViewerCountChange, setTeacherName, setTeacherToken, getTeacherToken, getViewerCount } from '../server/wsServer';
+import { announceReady, closeTunnel, copyUrl, openTunnel } from './tunnelSession';
 import { startWatching, stopWatching, setImageShareEnabled } from '../notebook/watcher';
 import { StatusBarManager } from './statusBar';
 import { SessionViewProvider } from './sidebarView';
@@ -18,7 +18,10 @@ import {
   stopSharing as stopTerminalSharing,
 } from '../terminal/terminalShare';
 
-let tunnel: TunnelManager | null = null;
+// 세션 하나의 수명. 종료를 시작하는 순간 취소되어, 진행 중이던 시작 과정이 화면을 되살리지 못하게 한다.
+let sessionAbort: AbortController | null = null;
+// 진행 중인 세션 정리. 끝나기 전에 새로 시작하면 이전 서버와 포트가 충돌하므로 Start가 이것을 기다린다.
+let stopping: Promise<void> | null = null;
 let isRunning = false;
 // 하단 Viewer Chat 패널 — 세션 시작 시 교사 모드로 자동 연결하기 위한 참조 (extension.ts에서 주입)
 let viewerChatPanel: ViewerChatPanelProvider | undefined;
@@ -68,10 +71,8 @@ async function ensureTunnelConsent(context: vscode.ExtensionContext): Promise<bo
  * 터널을 동기적으로 강제 종료한다 (프로세스 exit 핸들러용)
  */
 export function forceStopTunnel(): void {
-  if (tunnel) {
-    tunnel.stop();
-    tunnel = null;
-  }
+  sessionAbort?.abort();
+  closeTunnel();
 }
 
 export async function startSession(
@@ -86,24 +87,28 @@ export async function startSession(
     return;
   }
   isStarting = true;
-  // 새 수업이 시작되므로 터미널 공유 확인 대화상자를 다시 묻는다.
-  terminalConsentSkipped = false;
-
-  // 활성 에디터 확인 (노트북 또는 텍스트) — 파일 없이도 세션 시작 가능
-  const notebookEditor = vscode.window.activeNotebookEditor;
-  const textEditor = vscode.window.activeTextEditor;
-
-  const isNotebook = notebookEditor && notebookEditor.notebook.notebookType === 'jupyter-notebook';
-  const isTextFile = textEditor && textEditor.document.uri.scheme === 'file';
-
-  const config = getConfig();
-
-  // 터널(공개 URL) 사용 전 1회 명시적 동의 — 거부/취소 시 localhost로만 서비스
-  const tunnelConsent = config.tunnelProvider === 'cloudflare'
-    ? await ensureTunnelConsent(context)
-    : false;
+  await stopping?.catch(() => { /* 정리 실패는 종료 쪽에서 드러난다. 여기서 던지면 Start가 영영 잠긴다 */ });
+  const session = new AbortController();
+  sessionAbort = session;
 
   try {
+    // 새 수업이 시작되므로 터미널 공유 확인 대화상자를 다시 묻는다.
+    terminalConsentSkipped = false;
+
+    // 활성 에디터 확인 (노트북 또는 텍스트) — 파일 없이도 세션 시작 가능
+    const notebookEditor = vscode.window.activeNotebookEditor;
+    const textEditor = vscode.window.activeTextEditor;
+
+    const isNotebook = notebookEditor && notebookEditor.notebook.notebookType === 'jupyter-notebook';
+    const isTextFile = textEditor && textEditor.document.uri.scheme === 'file';
+
+    const config = getConfig();
+
+    // 터널(공개 URL) 사용 전 1회 명시적 동의 — 거부/취소 시 localhost로만 서비스
+    const tunnelConsent = config.tunnelProvider === 'cloudflare'
+      ? await ensureTunnelConsent(context)
+      : false;
+
     // PIN 없이 바로 시작 (뷰잉은 URL로 오픈, 교사 권한만 토큰으로 게이트)
     const pin: string | null = null;
     const teacherToken = crypto.randomBytes(24).toString('hex');
@@ -113,20 +118,8 @@ export async function startSession(
       { location: vscode.ProgressLocation.Notification, title: 'Starting Code Class Live Sharing...' },
       async (progress) => {
         progress.report({ message: 'Starting server...' });
-        const httpServer = await startHttpServer(config.port, config.bindAddress, async (busyPort) => {
-          // 포트 점유 프로세스를 죽이기 전 반드시 사용자 확인 (대개 이전 세션의 잔재지만
-          // 무관한 프로세스일 수도 있으므로 무단 종료하지 않는다)
-          const terminate = 'Terminate and Continue';
-          const picked = await vscode.window.showWarningMessage(
-            `Port ${busyPort} is in use by another process`,
-            {
-              modal: true,
-              detail: 'This is usually a previous sharing session that did not exit cleanly. Terminate that process and continue?',
-            },
-            terminate
-          );
-          return picked === terminate;
-        });
+        const httpServer = await startHttpServer(config.port, config.bindAddress);
+        const port = getServerPort() ?? config.port;
 
         // 2. WebSocket 서버 시작
         progress.report({ message: 'Starting WebSocket...' });
@@ -147,16 +140,13 @@ export async function startSession(
         startWatching();
 
         // Teacher Preview 패널이 열려있으면 새 세션으로 즉시 갱신.
-        // 터널 기동(수 초)을 기다리지 않는다 — 프리뷰는 ws://localhost로 붙으므로
+        // 터널 기동(수 초)을 기다리지 않는다. 프리뷰는 로컬 서버로 바로 붙으므로
         // 여기서 바로 재생성해야 구 패널이 stale 토큰으로 남는 창이 사라진다.
         TeacherPreviewPanel.reload(context);
 
         // 하단 Viewer Chat 패널을 교사 모드로 연결 — 강사도 학생과 동일 UI로 채팅.
         // (패널 표시/포커스 처리는 connectAsTeacher 내부에서 resolve 여부에 따라 수행)
-        viewerChatPanel?.connectAsTeacher(`ws://localhost:${config.port}`, teacherToken);
-
-        // 4. 터널 시작 (설정에 따라)
-        let tunnelUrl = `http://localhost:${config.port}`;
+        viewerChatPanel?.connectAsTeacher(`ws://127.0.0.1:${port}`, teacherToken);
 
         isRunning = true;
         let fileName: string;
@@ -168,63 +158,57 @@ export async function startSession(
           fileName = '(대기 중)';
         }
 
-        let tunnelStatus: string | undefined;
-
-        if (config.tunnelProvider === 'cloudflare' && tunnelConsent) {
-          progress.report({ message: 'Creating tunnel (this may take a few seconds)...' });
-          // 다운로드 바이너리는 globalStorage에 둔다 — 확장 설치 디렉터리 기록은
-          // 확장 무결성 검증을 깨뜨리고 업데이트 시 유실된다.
-          tunnel = new TunnelManager(context.globalStorageUri.fsPath);
-          try {
-            tunnelUrl = await tunnel.start(config.port, (msg) => {
-              progress.report({ message: msg });
-            });
-            tunnelStatus = undefined; // 성공 시 상태 메시지 제거
-          } catch (err) {
-            Logger.warn(`Tunnel failed, using localhost: ${err}`);
-            tunnelStatus = 'Tunnel failed — using localhost';
-            vscode.window.showWarningMessage(
-              `Tunnel creation failed (retries exhausted). Using local URL: http://localhost:${config.port}`
-            );
-          }
-        } else if (config.tunnelProvider === 'cloudflare') {
-          // 동의 거부/취소 — 이번 세션은 localhost로만 서비스
-          tunnelStatus = 'Tunnel off (not allowed) — localhost only';
-        }
-
-        // 5. UI 업데이트 (최종 URL 반영)
-        statusBar.show(0, tunnelUrl);
+        // 4. 사이드바를 먼저 실행 상태로 바꾼다. 터널을 만드는 동안에도 Stop을 누를 수 있어야 한다.
+        const localUrl = `http://127.0.0.1:${port}`;
+        const useTunnel = config.tunnelProvider === 'cloudflare' && tunnelConsent;
+        statusBar.show(0, useTunnel ? undefined : localUrl);
         sidebarView?.updateState({
           isRunning: true,
-          url: tunnelUrl,
-          port: config.port,
+          url: useTunnel ? undefined : localUrl,
+          port,
           pin: pin || undefined,
           teacherToken,
           viewerCount: 0,
           fileName,
-          tunnelStatus,
+          tunnelStatus: useTunnel
+            ? 'Creating tunnel...'
+            // 동의 거부/취소: 이번 세션은 localhost로만 서비스
+            : config.tunnelProvider === 'cloudflare' ? 'Tunnel off (not allowed): localhost only' : undefined,
         });
+        Logger.info(`Session started: ${localUrl}`);
 
-        // URL 클립보드 복사 (학생 배포용 — 교사 토큰을 붙이지 않은 원본 URL)
-        await vscode.env.clipboard.writeText(tunnelUrl);
+        // 5. 터널 시작 (설정에 따라)
+        if (useTunnel) {
+          progress.report({ message: 'Creating tunnel (this may take a few seconds)...' });
+          const opened = await openTunnel(
+            {
+              // 다운로드 바이너리는 globalStorage에 둔다. 확장 설치 디렉터리 기록은
+              // 확장 무결성 검증을 깨뜨리고 업데이트 시 유실된다.
+              storageDir: context.globalStorageUri.fsPath,
+              port,
+              teacherToken,
+              sessionSignal: session.signal,
+              statusBar,
+              sidebarView,
+            },
+            (msg) => progress.report({ message: msg })
+          );
+          if (opened || session.signal.aborted) return;
 
-        vscode.window.showInformationMessage(
-          `Code Class Live Sharing started! URL copied to clipboard: ${tunnelUrl}`,
-          'Open in Browser'
-        ).then((choice) => {
-          if (choice === 'Open in Browser') {
-            // 선생님 본인이 여는 탭 — URL 프래그먼트로 교사 토큰을 전달해
-            // teacherPanel로 조인시킨다(학생 수 미집계 + 교사 권한).
-            // 프래그먼트(#)는 서버/터널/프록시 로그에 남지 않고, 뷰어가 로드 즉시
-            // 주소창에서 제거한다. 클립보드의 학생용 URL에는 붙지 않는다.
-            vscode.env.openExternal(vscode.Uri.parse(`${tunnelUrl}#tt=${teacherToken}`));
-          }
-        });
+          statusBar.show(getViewerCount(), localUrl);
+          sidebarView?.updateState({ url: localUrl, tunnelStatus: 'Tunnel failed: using localhost' });
+          vscode.window.showWarningMessage(
+            `Tunnel creation failed (retries exhausted). Using local URL: ${localUrl}`
+          );
+        }
 
-        Logger.info(`Session started: ${tunnelUrl}`);
+        await copyUrl(localUrl);
+        if (session.signal.aborted) return;
+        announceReady(localUrl, teacherToken);
       }
     );
   } catch (err) {
+    if (session.signal.aborted) return; // 시작 도중 종료됨. 정리는 종료 쪽에서 한다.
     Logger.error('Failed to start session', err);
     vscode.window.showErrorMessage(
       `Failed to start session: ${err instanceof Error ? err.message : String(err)}`
@@ -246,7 +230,11 @@ export async function stopSession(
 }
 
 export async function createPoll(sidebarView?: SessionViewProvider) {
-  const config = getConfig();
+  const port = getServerPort();
+  if (!port) {
+    vscode.window.showWarningMessage('No active Code Class Live Sharing session.');
+    return;
+  }
 
   const question = await vscode.window.showInputBox({
     prompt: 'Enter poll question (optional)',
@@ -266,7 +254,7 @@ export async function createPoll(sidebarView?: SessionViewProvider) {
     const postData = JSON.stringify({ question, optionCount });
     // 서버가 IPv4 루프백(127.0.0.1)에만 바인딩되므로 Node fetch도 IPv4로 직접 접속
     // (Node 18의 fetch는 Happy Eyeballs 미적용 — localhost가 ::1로 먼저 풀리는 호스트에서 ECONNREFUSED 방지)
-    const url = `http://127.0.0.1:${config.port}/api/poll/start`;
+    const url = `http://127.0.0.1:${port}/api/poll/start`;
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
@@ -297,11 +285,15 @@ export async function createPoll(sidebarView?: SessionViewProvider) {
 }
 
 export async function endPollCommand(sidebarView?: SessionViewProvider) {
-  const config = getConfig();
+  const port = getServerPort();
+  if (!port) {
+    vscode.window.showWarningMessage('No active Code Class Live Sharing session.');
+    return;
+  }
 
   try {
     // IPv4 직접 접속 — poll/start와 동일한 이유
-    const url = `http://127.0.0.1:${config.port}/api/poll/end`;
+    const url = `http://127.0.0.1:${port}/api/poll/end`;
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
@@ -330,11 +322,23 @@ export async function endPollCommand(sidebarView?: SessionViewProvider) {
   }
 }
 
-async function cleanupSession(
+function cleanupSession(
   statusBar: StatusBarManager,
   sidebarView?: SessionViewProvider,
-) {
+): Promise<void> {
+  if (!stopping) {
+    stopping = tearDown(statusBar, sidebarView).finally(() => { stopping = null; });
+  }
+  return stopping;
+}
+
+async function tearDown(
+  statusBar: StatusBarManager,
+  sidebarView?: SessionViewProvider,
+): Promise<void> {
   isRunning = false;
+  sessionAbort?.abort();
+  sessionAbort = null;
 
   // 터미널 공유 중지와 링버퍼 폐기. WS 서버가 살아 있는 동안 해야 학생에게
   // terminal:state {sharing:false} 가 전달된다. 링버퍼를 비우지 않으면 다음 수업에
@@ -353,10 +357,7 @@ async function cleanupSession(
 
   stopWatching();
 
-  if (tunnel) {
-    tunnel.stop();
-    tunnel = null;
-  }
+  closeTunnel();
 
   await stopWsServer();
   await stopHttpServer();

@@ -39,6 +39,7 @@ If `cloudflared` is not already installed on the teacher's machine, the extensio
 ## Third-party components
 
 - **Cloudflare Tunnel** (`trycloudflare.com`) — transit relay for session traffic (only with consent, as above).
+- **cloudflare-dns.com**: after a tunnel is created, the extension looks up its own temporary hostname here (DNS over HTTPS) to check whether the URL is reachable, and repeats the check about once a minute during the session. Only that hostname is sent.
 - **cdnjs.cloudflare.com** — the student browser viewer loads standard rendering libraries (highlight.js, marked, KaTeX, DOMPurify, Mermaid) from this CDN with subresource integrity (SRI) checks.
 
 ## Children / classroom use

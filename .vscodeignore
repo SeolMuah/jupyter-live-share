@@ -21,6 +21,8 @@ draw*.png
 # 루트뿐 아니라 dist/viewer 등 어느 깊이에 섞여도 제외되도록 **/ 패턴도 함께 지정
 .omc/**
 **/.omc/**
+.agents/**
+skills-lock.json
 .playwright-mcp/**
 **/.playwright-mcp/**
 # 확장과 무관한 사용자 데이터/스크래치

@@ -477,9 +477,13 @@ export class ViewerChatPanelProvider implements vscode.WebviewViewProvider {
       let reconnectAttempts = 0;
       const MAX_RECONNECT = 10;
       const RECONNECT_DELAY_MS = 2000;
-      // 재접속 제외 코드: 정상 종료(1000), PIN 오류(4001), 정원 초과(4002),
-      // 토큰 무효(4003), join 타임아웃(4008) — 재시도해도 같은 결과
-      const NO_RECONNECT_CODES = [1000, 4001, 4002, 4003, 4008];
+      // 정원 초과(4002)는 끊긴 학생의 이전 접속이 정리되면 풀리므로 횟수 제한 없이 천천히 재시도한다
+      const SESSION_FULL_CODE = 4002;
+      const SESSION_FULL_RETRY_MS = 15000;
+      let waitingForSeat = false;
+      // 재접속 제외 코드: 정상 종료(1000), PIN 오류(4001),
+      // 토큰 무효(4003), join 타임아웃(4008). 재시도해도 같은 결과
+      const NO_RECONNECT_CODES = [1000, 4001, 4003, 4008];
 
       // 준비 완료 알림
       vscodeApi.postMessage({ type: 'ready' });
@@ -503,7 +507,6 @@ export class ViewerChatPanelProvider implements vscode.WebviewViewProvider {
             }
             connected = true;
             showChat();
-            addSystem('Chat connected');
           };
 
           ws.onmessage = (event) => {
@@ -516,8 +519,15 @@ export class ViewerChatPanelProvider implements vscode.WebviewViewProvider {
           ws.onclose = (event) => {
             connected = false;
             ws = null;
-            addSystem('Chat disconnected');
-            maybeReconnect(event && event.code);
+            const code = event && event.code;
+            if (code !== SESSION_FULL_CODE) {
+              addSystem('Chat disconnected');
+            } else if (!waitingForSeat) {
+              // 자리를 기다리는 동안 같은 문구가 쌓이지 않도록 한 번만 알린다
+              waitingForSeat = true;
+              addSystem('정원이 가득 찼습니다. 자리가 나면 자동으로 접속합니다.');
+            }
+            maybeReconnect(code);
           };
 
           ws.onerror = () => { /* onclose handles cleanup */ };
@@ -527,13 +537,17 @@ export class ViewerChatPanelProvider implements vscode.WebviewViewProvider {
       function maybeReconnect(code) {
         if (!lastConn) return;
         if (NO_RECONNECT_CODES.indexOf(code) !== -1) return;
-        if (reconnectAttempts >= MAX_RECONNECT) return;
-        reconnectAttempts++;
-        addSystem('Reconnecting... (' + reconnectAttempts + '/' + MAX_RECONNECT + ')');
+        const full = code === SESSION_FULL_CODE;
+        if (!full) {
+          if (reconnectAttempts >= MAX_RECONNECT) return;
+          reconnectAttempts++;
+          addSystem('Reconnecting... (' + reconnectAttempts + '/' + MAX_RECONNECT + ')');
+        }
+        const delay = (full ? SESSION_FULL_RETRY_MS : RECONNECT_DELAY_MS) * (0.5 + Math.random());
         reconnectTimer = setTimeout(() => {
           if (!lastConn) return;
           connectWs(lastConn.wsUrl, lastConn.pin, nickname, lastConn.teacherToken);
-        }, RECONNECT_DELAY_MS);
+        }, delay);
       }
 
       function disconnectWs() {
@@ -569,6 +583,8 @@ export class ViewerChatPanelProvider implements vscode.WebviewViewProvider {
           case 'join:result':
             if (msg.data.success) {
               reconnectAttempts = 0; // 성공 시 재접속 카운터 리셋
+              waitingForSeat = false;
+              addSystem('Chat connected');
             }
             // 교사 모드는 서버가 닉네임(teacherName)을 이미 설정하므로 join:name 불필요
             if (msg.data.success && nickname && !isTeacherMode) {

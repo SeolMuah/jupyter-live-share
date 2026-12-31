@@ -2,8 +2,14 @@ import * as vscode from 'vscode';
 import * as crypto from 'crypto';
 import { getConfig } from '../utils/config';
 import { getTeacherToken } from '../server/wsServer';
+import { getServerPort } from '../server/httpServer';
 import { Logger } from '../utils/logger';
 import { openDownloadUrl } from './viewerPanel';
+
+/** 세션이 실제로 쓰는 포트로 접속한다. 세션이 없으면 설정값(시작되면 토큰 폴링이 갱신). */
+function getLocalWsUrl(): string {
+  return `ws://127.0.0.1:${getServerPort() ?? getConfig().port}`;
+}
 
 export class TeacherPreviewPanel {
   public static currentPanel: TeacherPreviewPanel | undefined;
@@ -28,7 +34,7 @@ export class TeacherPreviewPanel {
         this.panel.webview.postMessage({
           type: 'teacherToken',
           token: token || '',
-          wsUrl: `ws://localhost:${getConfig().port}`,
+          wsUrl: getLocalWsUrl(),
           hasSession: !!token,
         });
       } else if (msg && msg.type === 'download') {
@@ -47,8 +53,7 @@ export class TeacherPreviewPanel {
    *  전혀 없어 reload가 패널을 재생성하지 못하면 영영 멈추는 막다른 골목이었다.)
    */
   private refreshHtml(): void {
-    const port = getConfig().port;
-    this.panel.webview.html = this.getHtmlContent(`ws://localhost:${port}`);
+    this.panel.webview.html = this.getHtmlContent(getLocalWsUrl());
   }
 
   public static createOrShow(context: vscode.ExtensionContext, viewColumn?: vscode.ViewColumn, preserveFocus = false) {

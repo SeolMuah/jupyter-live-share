@@ -138,7 +138,7 @@ Teachers can run real-time polls with students.
 
 | Setting                        | Default       | Description                                  |
 | ------------------------------ | ------------- | -------------------------------------------- |
-| `codeClassLive.port`           | `48632`       | Local server port                            |
+| `codeClassLive.port`           | `48632`       | Local server port. If it is in use, the next free port is used automatically (except with `bindAddress` `0.0.0.0`) |
 | `codeClassLive.maxViewers`     | `100`         | Max concurrent viewers                       |
 | `codeClassLive.tunnelProvider` | `cloudflare`  | Tunnel provider (`cloudflare` or `none`)     |
 | `codeClassLive.bindAddress`    | `127.0.0.1`   | Server bind interface. Keep the default unless you need direct LAN access without the tunnel — `0.0.0.0` exposes the session to everyone on your local network |
